@@ -15,14 +15,14 @@ class WpHookExtractor {
 	 *
 	 * @var array
 	 */
-	private $config;
+	protected $config;
 
 	/**
 	 * Warnings collected during extraction.
 	 *
 	 * @var array
 	 */
-	private $warnings = array();
+	protected $warnings = array();
 
 	/**
 	 * Constructor.
@@ -43,6 +43,16 @@ class WpHookExtractor {
 			),
 			$config
 		);
+	}
+
+	/**
+	 * Gets a configuration value.
+	 *
+	 * @param string $key Configuration key.
+	 * @return mixed Configuration value.
+	 */
+	public function get_config_value( $key ) {
+		return $this->config[ $key ] ?? null;
 	}
 
 	/**
@@ -256,73 +266,9 @@ class WpHookExtractor {
 	 * @return array Parameters and signature.
 	 */
 	public function extract_vars( $params, $tokens, $i ) {
-		$parens        = array();
-		$var           = 0;
-		$vars          = array( '' );
-		$signature     = $tokens[ $i ][1];
-		$line          = $tokens[ $i ][2];
-		$search_window = 100;
-		for ( $j = $i + 1; $j < $i + $search_window; $j++ ) {
-			if ( ! isset( $tokens[ $j ] ) ) {
-				break;
-			}
-			$token = $tokens[ $j ];
-			if ( is_string( $token ) ) {
-				$open_paren = false;
-				$signature .= $token;
-				switch ( $token ) {
-					case '[':
-					case '(':
-					case '{':
-						$vars[ $var ] .= $token;
-						$parens[]      = $token;
-
-						break;
-					case ')':
-						$open_paren = '(';
-						// Intentional fallthrough.
-					case ']':
-						if ( ! $open_paren ) {
-							$open_paren = '[';
-						}
-						// Intentional fallthrough.
-					case '}':
-						if ( ! $open_paren ) {
-							$open_paren = '{';
-						}
-						$vars[ $var ] .= $token;
-
-						if ( end( $parens ) === $open_paren ) {
-							array_pop( $parens );
-						}
-						if ( empty( $parens ) ) {
-							$vars[ $var ] = substr( $vars[ $var ], 0, -1 );
-							// all of the filter has been consumed.
-							break 2;
-						}
-						break;
-					case ',':
-						if ( count( $parens ) === 1 ) {
-							++$var;
-							$vars[ $var ] = '';
-						} else {
-							$vars[ $var ] .= $token;
-						}
-						break;
-					default:
-						$vars[ $var ] .= $token;
-						break;
-				}
-			} elseif ( is_array( $token ) ) {
-				$signature .= $token[1];
-				if ( T_WHITESPACE !== $token[0] ) {
-					$vars[ $var ] .= $token[1];
-				}
-			}
-		}
-		if ( $j === $i + $search_window ) {
-			$signature = rtrim( $signature ) . PHP_EOL . '// ...';
-		}
+		$call      = $this->extract_call_arguments( $tokens, $i, 100 );
+		$vars      = $call['args'];
+		$signature = $call['signature'];
 		array_shift( $vars );
 		foreach ( $vars as $k => $var ) {
 			if ( isset( $params[ $k ] ) ) {
@@ -337,13 +283,253 @@ class WpHookExtractor {
 	}
 
 	/**
+	 * Extracts top-level arguments from a function call.
+	 *
+	 * @param array $tokens All tokens from the file.
+	 * @param int   $i      Current token index.
+	 * @param int   $search_window Maximum number of tokens to search.
+	 * @return array Arguments and signature.
+	 */
+	protected function extract_call_arguments( $tokens, $i, $search_window = 300 ) {
+		$parens        = array();
+		$arg           = 0;
+		$args          = array( '' );
+		$signature     = $tokens[ $i ][1];
+		$started       = false;
+
+		for ( $j = $i + 1; $j < $i + $search_window; $j++ ) {
+			if ( ! isset( $tokens[ $j ] ) ) {
+				break;
+			}
+			$token = $tokens[ $j ];
+			if ( is_string( $token ) ) {
+				$open_paren = false;
+				$signature .= $token;
+				switch ( $token ) {
+					case '[':
+					case '(':
+					case '{':
+						if ( ! $started && '(' === $token ) {
+							$started  = true;
+							$parens[] = $token;
+							break;
+						}
+						$args[ $arg ] .= $token;
+						$parens[]      = $token;
+						break;
+					case ')':
+						$open_paren = '(';
+						// Intentional fallthrough.
+					case ']':
+						if ( ! $open_paren ) {
+							$open_paren = '[';
+						}
+						// Intentional fallthrough.
+					case '}':
+						if ( ! $open_paren ) {
+							$open_paren = '{';
+						}
+						$args[ $arg ] .= $token;
+
+						if ( end( $parens ) === $open_paren ) {
+							array_pop( $parens );
+						}
+						if ( empty( $parens ) ) {
+							$args[ $arg ] = substr( $args[ $arg ], 0, -1 );
+							break 2;
+						}
+						break;
+					case ',':
+						if ( count( $parens ) === 1 ) {
+							++$arg;
+							$args[ $arg ] = '';
+						} else {
+							$args[ $arg ] .= $token;
+						}
+						break;
+					default:
+						$args[ $arg ] .= $token;
+						break;
+				}
+			} elseif ( is_array( $token ) ) {
+				$signature .= $token[1];
+				if ( T_WHITESPACE !== $token[0] ) {
+					$args[ $arg ] .= $token[1];
+				}
+			}
+		}
+
+		if ( $j === $i + $search_window ) {
+			$signature = rtrim( $signature ) . PHP_EOL . '// ...';
+		}
+
+		return array(
+			'args'      => $args,
+			'signature' => $signature,
+		);
+	}
+
+	/**
+	 * Parses static key/value pairs from an array expression.
+	 *
+	 * @param string $expression Array expression.
+	 * @return array Parsed values and raw expressions.
+	 */
+	protected function parse_static_array_expression( $expression ) {
+		$values = array();
+		$raw    = array();
+		$body   = $this->strip_array_wrapper( trim( $expression ) );
+
+		foreach ( $this->split_top_level( $body, ',' ) as $item ) {
+			$parts = $this->split_top_level( $item, '=>' );
+			if ( 1 === count( $parts ) ) {
+				$raw[] = trim( $item );
+				$values[] = $this->extract_static_value( $item );
+				continue;
+			}
+			if ( 2 !== count( $parts ) ) {
+				continue;
+			}
+
+			$key            = trim( trim( $parts[0] ), '"\'' );
+			$value          = trim( $parts[1] );
+			$raw[ $key ]    = $value;
+			$values[ $key ] = $this->extract_static_value( $value );
+		}
+
+		return array(
+			'values' => $values,
+			'raw'    => $raw,
+		);
+	}
+
+	/**
+	 * Strips the outer array syntax from an expression.
+	 *
+	 * @param string $expression Array expression.
+	 * @return string Array body.
+	 */
+	protected function strip_array_wrapper( $expression ) {
+		if ( preg_match( '/^array\((.*)\)$/s', $expression, $matches ) ) {
+			return $matches[1];
+		}
+		if ( '[' === substr( $expression, 0, 1 ) && ']' === substr( $expression, -1 ) ) {
+			return substr( $expression, 1, -1 );
+		}
+
+		return $expression;
+	}
+
+	/**
+	 * Splits an expression by a delimiter at top level only.
+	 *
+	 * @param string $expression Expression to split.
+	 * @param string $delimiter  Delimiter.
+	 * @return array Split parts.
+	 */
+	protected function split_top_level( $expression, $delimiter ) {
+		$parts         = array();
+		$current       = '';
+		$depth         = 0;
+		$quote         = '';
+		$delimiter_len = strlen( $delimiter );
+		$len           = strlen( $expression );
+
+		for ( $i = 0; $i < $len; $i++ ) {
+			$char = $expression[ $i ];
+
+			if ( $quote ) {
+				$current .= $char;
+				if ( '\\' === $char && $i + 1 < $len ) {
+					++$i;
+					$current .= $expression[ $i ];
+					continue;
+				}
+				if ( $char === $quote ) {
+					$quote = '';
+				}
+				continue;
+			}
+
+			if ( '"' === $char || "'" === $char ) {
+				$quote    = $char;
+				$current .= $char;
+				continue;
+			}
+
+			if ( in_array( $char, array( '(', '[', '{' ), true ) ) {
+				++$depth;
+			} elseif ( in_array( $char, array( ')', ']', '}' ), true ) ) {
+				--$depth;
+			}
+
+			if ( 0 === $depth && substr( $expression, $i, $delimiter_len ) === $delimiter ) {
+				$parts[] = trim( $current );
+				$current = '';
+				$i      += $delimiter_len - 1;
+				continue;
+			}
+
+			$current .= $char;
+		}
+
+		if ( '' !== trim( $current ) ) {
+			$parts[] = trim( $current );
+		}
+
+		return $parts;
+	}
+
+	/**
+	 * Extracts a simple display value from a PHP expression.
+	 *
+	 * @param string $expression PHP expression.
+	 * @return mixed Static value or original expression.
+	 */
+	protected function extract_static_value( $expression ) {
+		$expression = trim( $expression );
+
+		if ( strlen( $expression ) - strlen( trim( $expression, '"\'' ) ) === 2 ) {
+			return trim( $expression, '"\'' );
+		}
+		if ( preg_match( '/^__\(\s*([\'"][^\'"]+[\'"])/', $expression, $matches ) ) {
+			return trim( $matches[1], '"\'' );
+		}
+		if ( in_array( $expression, array( 'true', 'false' ), true ) ) {
+			return 'true' === $expression;
+		}
+		if ( 'null' === $expression ) {
+			return null;
+		}
+		if ( is_numeric( $expression ) ) {
+			return 0 + $expression;
+		}
+		if ( preg_match( '/^array_merge\((.*)\)$/s', $expression, $matches ) ) {
+			$merged = array();
+			foreach ( $this->split_top_level( $matches[1], ',' ) as $argument ) {
+				$value = $this->extract_static_value( $argument );
+				if ( ! is_array( $value ) ) {
+					return $expression;
+				}
+				$merged = array_merge( $merged, $value );
+			}
+			return $merged;
+		}
+		if ( preg_match( '/^(array\(|\[)/', $expression ) ) {
+			return $this->parse_static_array_expression( $expression )['values'];
+		}
+
+		return $expression;
+	}
+
+	/**
 	 * Parses a docblock comment and extracts tags.
 	 *
 	 * @param string $raw_comment The raw docblock comment.
 	 * @param array  $params      Existing parameters.
 	 * @return array Parsed tags from the docblock.
 	 */
-	private function parse_docblock( $raw_comment, $params ) {
+	protected function parse_docblock( $raw_comment, $params ) {
 		if ( preg_match( '#^([ \t]*\*\s*|//\s*)?Documented (in|at) #m', $raw_comment ) ) {
 			return array();
 		}
@@ -656,8 +842,11 @@ class WpHookExtractor {
 		$index     = '';
 		$section   = '';
 		$hook_docs = array();
+		$page_map  = array();
 
 		foreach ( $hooks as $hook => $data ) {
+			$page_name = $this->get_documentation_page_name( $hook, $data );
+			$page_map[ $hook ] = $page_name;
 			if ( $section !== $data['section'] ) {
 				$section = $data['section'];
 				$index  .= PHP_EOL . '## ' . $section . PHP_EOL . PHP_EOL;
@@ -666,6 +855,28 @@ class WpHookExtractor {
 
 			if ( ! $this->config['github_wiki'] ) {
 				$sections['headline'] = "# $hook\n\n";
+			}
+
+			$link_ext = $this->config['github_wiki'] ? '' : '.md';
+
+			if ( 'wp_register_ability' === $data['type'] ) {
+				$sections['headline'] = "# $hook\n\n";
+				$data['ability_name'] = $hook;
+				$index .= "- [`$hook`]($page_name$link_ext)";
+				if ( ! empty( $data['comment'] ) ) {
+					$index .= ' ' . strtok( $data['comment'], PHP_EOL );
+				}
+				$index .= PHP_EOL;
+
+				if ( ! empty( $data['comment'] ) ) {
+					$sections['description'] = PHP_EOL . $data['comment'] . PHP_EOL . PHP_EOL;
+				}
+
+				$hook_docs[ $hook ] = array_merge(
+					$sections,
+					$this->create_ability_documentation_sections( $data, $github_blob_url, $link_ext )
+				);
+				continue;
 			}
 
 			// Add deprecation warning if this is a deprecated hook.
@@ -687,9 +898,8 @@ class WpHookExtractor {
 			}
 
 			$has_example = false;
-			$link_ext    = $this->config['github_wiki'] ? '' : '.md';
 			if ( ! empty( $data['deprecated'] ) ) {
-				$index .= "- [~~`$hook`~~]($hook$link_ext) **DEPRECATED**";
+				$index .= "- [~~`$hook`~~]($page_name$link_ext) **DEPRECATED**";
 				if ( ! empty( $data['replacement'] ) ) {
 					// Check if replacement looks like a hook name or a message.
 					if ( strpos( $data['replacement'], ' ' ) === false && ! strpos( $data['replacement'], '.' ) ) {
@@ -699,7 +909,7 @@ class WpHookExtractor {
 					}
 				}
 			} else {
-				$index .= "- [`$hook`]($hook$link_ext)";
+				$index .= "- [`$hook`]($page_name$link_ext)";
 				if ( ! empty( $data['comment'] ) ) {
 					$index .= ' ' . strtok( $data['comment'], PHP_EOL );
 				}
@@ -770,7 +980,7 @@ class WpHookExtractor {
 
 						if ( false !== strpos( $var, ' ' ) && false === strpos( $var, '\'' ) ) {
 							$param      = $var;
-							$p          = preg_split( '/ +/', $param, 3 );
+							$p          = $this->split_type( $param, 3 );
 							$vars[ $k ] = $p[1];
 							continue;
 						}
@@ -842,7 +1052,7 @@ class WpHookExtractor {
 					}
 
 					++$count;
-					$p    = preg_split( '/ +/', $param, 3 );
+					$p    = $this->split_type( $param, 3 );
 					$p[0] = $this->maybe_prefix_namespace( $p[0] );
 					// Determine if this parameter should be optional (not used consistently across all files).
 					$is_optional = $i >= $consistent_param_count;
@@ -1040,7 +1250,7 @@ class WpHookExtractor {
 			if ( ! empty( $data['returns'] ) ) {
 				$returns_content = "## Returns\n";
 				$returns_value   = is_array( $data['returns'] ) ? $data['returns'][0][0] : $data['returns'];
-				$p               = preg_split( '/ +/', $returns_value, 2 );
+				$p               = $this->split_type( $returns_value, 2 );
 				$p[0]            = $this->maybe_prefix_namespace( $p[0] );
 				if ( ! isset( $p[1] ) ) {
 					$p[1] = '';
@@ -1050,13 +1260,7 @@ class WpHookExtractor {
 				$sections['returns'] = $returns_content;
 			}
 
-			$files_content = "## Files\n\n";
-			foreach ( $data['files'] as $file => $signature ) {
-				$files_content .= "- [$file](" . $github_blob_url . str_replace( ':', '#L', $file ) . ")\n";
-				$files_content .= '```php' . PHP_EOL . $signature . PHP_EOL . '```' . PHP_EOL . PHP_EOL;
-			}
-			$files_content    .= "\n\n[← All Hooks](Hooks$link_ext)\n";
-			$sections['files'] = $files_content;
+			$sections['files'] = $this->create_files_section( $data, $github_blob_url, $link_ext );
 
 			$hook_docs[ $hook ] = $sections;
 		}
@@ -1064,7 +1268,417 @@ class WpHookExtractor {
 		return array(
 			'index' => $index,
 			'hooks' => $hook_docs,
+			'pages' => $page_map,
 		);
+	}
+
+	/**
+	 * Creates documentation sections for an ability.
+	 *
+	 * @param array  $data            Ability data.
+	 * @param string $github_blob_url Base URL for GitHub blob links.
+	 * @param string $link_ext        Documentation link extension.
+	 * @return array Documentation sections.
+	 */
+	private function create_ability_documentation_sections( $data, $github_blob_url, $link_ext ) {
+		return array(
+			'ability'  => $this->create_ability_summary_section( $data ),
+			'schemas'  => $this->create_ability_schema_sections( $data ),
+			'metadata' => $this->create_ability_metadata_section( $data ),
+			'example'  => $this->create_ability_example( $data ),
+			'files'    => $this->create_files_section( $data, $github_blob_url, $link_ext ),
+		);
+	}
+
+	/**
+	 * Creates the summary section for an ability.
+	 *
+	 * @param array $data Ability data.
+	 * @return string Markdown content.
+	 */
+	private function create_ability_summary_section( $data ) {
+		$ability_content = "## Ability\n";
+		if ( ! empty( $data['ability_namespace'] ) ) {
+			$ability_content .= "\n- Namespace: `{$data['ability_namespace']}`";
+		}
+		if ( ! empty( $data['ability_slug'] ) ) {
+			$ability_content .= "\n- Name: `{$data['ability_slug']}`";
+		}
+		foreach (
+			array(
+				'label'    => 'Label',
+				'category' => 'Category',
+			) as $key => $label
+		) {
+			$value = $this->get_ability_display_value( $data, $key );
+			if ( '' !== $value ) {
+				$ability_content .= "\n- {$label}: `{$value}`";
+			}
+		}
+		foreach (
+			array(
+				'execute_callback'    => 'Execute callback',
+				'permission_callback' => 'Permission callback',
+			) as $key => $label
+		) {
+			$value = $this->get_ability_display_value( $data, $key );
+			if ( '' !== $value ) {
+				$ability_content .= "\n- {$label}: `{$value}`";
+			}
+		}
+		if ( isset( $data['ability']['meta']['show_in_rest'] ) ) {
+			$ability_content .= "\n- REST API: `" . ( $data['ability']['meta']['show_in_rest'] ? 'true' : 'false' ) . '`';
+		}
+
+		return $ability_content . PHP_EOL . PHP_EOL;
+	}
+
+	/**
+	 * Gets a displayable ability argument value.
+	 *
+	 * @param array  $data Ability data.
+	 * @param string $key  Ability argument key.
+	 * @return string Display value.
+	 */
+	private function get_ability_display_value( $data, $key ) {
+		if ( isset( $data['ability'][ $key ] ) && is_scalar( $data['ability'][ $key ] ) && '' !== $data['ability'][ $key ] ) {
+			return (string) $data['ability'][ $key ];
+		}
+		if ( ! empty( $data['ability_raw'][ $key ] ) ) {
+			return $data['ability_raw'][ $key ];
+		}
+
+		return '';
+	}
+
+	/**
+	 * Creates the schema sections for an ability.
+	 *
+	 * @param array $data Ability data.
+	 * @return string Markdown content.
+	 */
+	private function create_ability_schema_sections( $data ) {
+		$content = '';
+		foreach (
+			array(
+				'input_schema'  => 'Input Schema',
+				'output_schema' => 'Output Schema',
+			) as $key => $title
+		) {
+			if ( empty( $data['ability_raw'][ $key ] ) ) {
+				continue;
+			}
+			$content .= '## ' . $title . PHP_EOL . PHP_EOL;
+			$schema = $data['ability'][ $key ] ?? null;
+			$content .= is_array( $schema ) ? $this->render_ability_schema( $schema ) : "See the schema definition for this dynamically defined format.\n\n";
+			$content .= $this->ability_definition_details( 'Schema definition', $data['ability_raw'][ $key ] );
+		}
+
+		return $content;
+	}
+
+	/**
+	 * Escapes text used inside a Markdown table cell.
+	 *
+	 * @param mixed $value Cell value.
+	 * @return string Escaped text.
+	 */
+	private function ability_table_value( $value ) {
+		if ( ! is_string( $value ) ) {
+			$value = json_encode( $value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- Standalone tool without WordPress.
+		}
+		return str_replace( array( '|', "\r", "\n", '`', '<', '>' ), array( '&#124;', '', '<br>', '&#96;', '&lt;', '&gt;' ), $value );
+	}
+
+	/**
+	 * Keeps the full PHP definition available for reference.
+	 *
+	 * @param string $title Disclosure title.
+	 * @param string $expression PHP expression.
+	 * @return string Markdown disclosure.
+	 */
+	private function ability_definition_details( $title, $expression ) {
+		return '<details>' . PHP_EOL . '<summary>' . $title . '</summary>' . PHP_EOL . PHP_EOL
+			. '```php' . PHP_EOL . $this->format_ability_expression( $expression ) . PHP_EOL . '```' . PHP_EOL . PHP_EOL . '</details>' . PHP_EOL . PHP_EOL;
+	}
+
+	/**
+	 * Describes a schema as fields, constraints, and nested formats.
+	 *
+	 * @param array  $schema Schema definition.
+	 * @param string $path Nested field path.
+	 * @param int    $depth Nesting depth.
+	 * @return string Human-readable Markdown.
+	 */
+	private function render_ability_schema( $schema, $path = '', $depth = 0 ) {
+		if ( $depth > 20 ) {
+			return "See the schema definition for further nesting.\n\n";
+		}
+		$content = '';
+		if ( '' !== $path ) {
+			$content .= '### ' . $this->ability_table_value( $path ) . PHP_EOL . PHP_EOL;
+		}
+		if ( isset( $schema['type'] ) ) {
+			$content .= '**Type:** ' . $this->ability_table_value( $schema['type'] ) . PHP_EOL . PHP_EOL;
+		}
+		if ( isset( $schema['description'] ) ) {
+			$content .= $this->ability_table_value( $schema['description'] ) . PHP_EOL . PHP_EOL;
+		}
+		$constraints = $this->ability_schema_constraints( $schema );
+		if ( $constraints ) {
+			$content .= $constraints . PHP_EOL . PHP_EOL;
+		}
+		if ( array_key_exists( 'additionalProperties', $schema ) && false === $schema['additionalProperties'] ) {
+			$content .= "Additional fields are not allowed.\n\n";
+		}
+		if ( array_diff( array_keys( $schema ), array( 'type', 'description', 'properties', 'required', 'items', 'additionalProperties', 'enum', 'const', 'default', 'examples', 'format', 'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf', 'minLength', 'maxLength', 'pattern', 'minItems', 'maxItems', 'uniqueItems', 'minProperties', 'maxProperties', 'title' ) ) ) {
+			$content .= "Further schema rules are available in the schema definition.\n\n";
+		}
+		$properties = $schema['properties'] ?? array();
+		if ( is_array( $properties ) && $properties ) {
+			$content .= "| Field | Type | Required | Description | Constraints |\n| --- | --- | --- | --- | --- |\n";
+			foreach ( $properties as $name => $property ) {
+				$property = is_array( $property ) ? $property : array();
+				$required = is_array( $schema['required'] ?? null ) && in_array( $name, $schema['required'], true );
+				$content .= '| ' . $this->ability_table_value( $name ) . ' | ' . $this->ability_table_value( $property['type'] ?? 'See definition' ) . ' | ' . ( $required ? 'Yes' : 'No' ) . ' | ' . $this->ability_table_value( $property['description'] ?? '' ) . ' | ' . $this->ability_schema_constraints( $property ) . " |\n";
+			}
+			$content .= PHP_EOL;
+			foreach ( $properties as $name => $property ) {
+				if ( is_array( $property ) && ( isset( $property['properties'] ) || isset( $property['items'] ) || is_array( $property['additionalProperties'] ?? null ) ) ) {
+					$content .= $this->render_ability_schema( $property, '' === $path ? $name : $path . '.' . $name, $depth + 1 );
+				}
+			}
+		} elseif ( ! is_array( $properties ) ) {
+			$content .= "Fields are defined dynamically; see the schema definition.\n\n";
+		}
+		foreach ( array(
+			'items'                => 'List item',
+			'additionalProperties' => 'Additional field value',
+		) as $key => $label ) {
+			if ( is_array( $schema[ $key ] ?? null ) ) {
+				$content .= $this->render_ability_schema( $schema[ $key ], ( $path ? $path . ': ' : '' ) . $label, $depth + 1 );
+			}
+		}
+
+		return $content ? $content : "See the schema definition for the accepted format.\n\n";
+	}
+
+	/**
+	 * Describes common JSON Schema constraints.
+	 *
+	 * @param array $schema Schema definition.
+	 * @return string Readable constraints.
+	 */
+	private function ability_schema_constraints( $schema ) {
+		$labels = array(
+			'enum'             => 'Allowed values',
+			'const'            => 'Value',
+			'default'          => 'Default',
+			'examples'         => 'Examples',
+			'format'           => 'Format',
+			'minimum'          => 'Minimum',
+			'maximum'          => 'Maximum',
+			'exclusiveMinimum' => 'Greater than',
+			'exclusiveMaximum' => 'Less than',
+			'multipleOf'       => 'Multiple of',
+			'minLength'        => 'Minimum length',
+			'maxLength'        => 'Maximum length',
+			'pattern'          => 'Pattern',
+			'minItems'         => 'Minimum items',
+			'maxItems'         => 'Maximum items',
+			'uniqueItems'      => 'Unique items',
+			'minProperties'    => 'Minimum fields',
+			'maxProperties'    => 'Maximum fields',
+		);
+		$parts = array();
+		foreach ( $labels as $key => $label ) {
+			if ( array_key_exists( $key, $schema ) ) {
+				$parts[] = $label . ': ' . $this->ability_table_value( $schema[ $key ] );
+			}
+		}
+		foreach ( array( '$ref', 'allOf', 'anyOf', 'oneOf', 'not', 'if', 'then', 'else', 'dependentRequired' ) as $key ) {
+			if ( array_key_exists( $key, $schema ) ) {
+				$parts[] = 'Further rules: see schema definition';
+				break;
+			}
+		}
+		return implode( '; ', $parts );
+	}
+
+	/**
+	 * Formats nested PHP expressions while retaining unresolved expressions.
+	 *
+	 * @param string $expression PHP expression.
+	 * @param int    $depth Indentation depth.
+	 * @return string Readable PHP.
+	 */
+	private function format_ability_expression( $expression, $depth = 0 ) {
+		$expression = trim( $expression );
+		$pair = $this->split_top_level( $expression, '=>' );
+		if ( 2 === count( $pair ) ) {
+			return $pair[0] . ' => ' . $this->format_ability_expression( $pair[1], $depth );
+		}
+		if ( preg_match( '/^(array|array_merge)\((.*)\)$/s', $expression, $match ) ) {
+			$open = $match[1] . '(';
+			$close = ')';
+			$body = $match[2];
+		} elseif ( '[' === substr( $expression, 0, 1 ) && ']' === substr( $expression, -1 ) ) {
+			$open = '[';
+			$close = ']';
+			$body = substr( $expression, 1, -1 );
+		} else {
+			return $expression;
+		}
+		$items = $this->split_top_level( $body, ',' );
+		if ( ! $items ) {
+			return $open . $close;
+		}
+		$output = $open . PHP_EOL;
+		foreach ( $items as $item ) {
+			$output .= str_repeat( '    ', $depth + 1 ) . $this->format_ability_expression( $item, $depth + 1 ) . ',' . PHP_EOL;
+		}
+		return $output . str_repeat( '    ', $depth ) . $close;
+	}
+
+	/**
+	 * Creates a documented example or an automatic execution example.
+	 *
+	 * @param array $data Ability details.
+	 * @return string Markdown example.
+	 */
+	private function create_ability_example( $data ) {
+		if ( ! empty( $data['examples'] ) ) {
+			$content = '';
+			foreach ( $data['examples'] as $example ) {
+				$content .= "## Example\n\n";
+				if ( ! empty( $example['title'] ) ) {
+					$content .= $example['title'] . "\n\n";
+				}
+				$content .= $example['content'] . "\n\n";
+			}
+			return $content;
+		}
+		$name = var_export( $data['ability_name'], true ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export -- Serialize a PHP literal for the generated example.
+		$code = '$ability = wp_get_ability( ' . $name . " );\n\nif ( \$ability ) {\n";
+		$schema = $data['ability']['input_schema'] ?? null;
+		if ( is_array( $schema ) ) {
+			$input = $this->ability_example_value( $schema );
+			$code .= '    $input = ' . $this->format_ability_expression( $input, 1 ) . ";\n";
+			$code .= '    $result = $ability->execute( $input );' . "\n";
+		} elseif ( null === $schema ) {
+			$code .= '    $result = $ability->execute();' . "\n";
+		} else {
+			$code .= "    // Supply input matching the input schema.\n" . '    $result = $ability->execute( $input );' . "\n";
+		}
+		$code .= "\n    if ( is_wp_error( \$result ) ) {\n        // Handle the error.\n    } else {\n        // Use the result.\n    }\n}";
+		return "## Auto-generated Example\n\n```php\n" . $code . "\n```\n\n";
+	}
+
+	/**
+	 * Builds illustrative input from declared schema values and types.
+	 *
+	 * @param array $schema Input schema.
+	 * @return string PHP example value.
+	 */
+	private function ability_example_value( $schema ) {
+		foreach ( array( 'examples', 'enum' ) as $key ) {
+			if ( ! empty( $schema[ $key ] ) && is_array( $schema[ $key ] ) ) {
+				return var_export( reset( $schema[ $key ] ), true ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export -- Serialize a PHP literal for the generated example.
+			}
+		}
+		if ( array_key_exists( 'default', $schema ) ) {
+			return var_export( $schema['default'], true ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export -- Serialize a PHP literal for the generated example.
+		}
+		switch ( $schema['type'] ?? 'object' ) {
+			case 'object':
+				$properties = array();
+				foreach ( is_array( $schema['properties'] ?? null ) ? $schema['properties'] : array() as $name => $property ) {
+					if ( is_array( $property ) && in_array( $name, $schema['required'] ?? array(), true ) ) {
+						$properties[] = var_export( $name, true ) . ' => ' . $this->ability_example_value( $property ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export -- Serialize a PHP literal for the generated example.
+					}
+				}
+				return $properties ? 'array(' . implode( ',', $properties ) . ')' : '(object) array()';
+			case 'array':
+				return 'array(' . $this->ability_example_value( $schema['items'] ?? array( 'type' => 'string' ) ) . ')';
+			case 'boolean':
+				return 'true';
+			case 'integer':
+			case 'number':
+				return (string) max( 1, $schema['minimum'] ?? 1 );
+			case 'null':
+				return 'null';
+			default:
+				return var_export( str_repeat( 'Example', max( 1, ceil( ( $schema['minLength'] ?? 1 ) / 7 ) ) ), true ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export -- Serialize a PHP literal for the generated example.
+		}
+	}
+
+	/**
+	 * Creates the metadata section for an ability.
+	 *
+	 * @param array $data Ability data.
+	 * @return string Markdown content.
+	 */
+	private function create_ability_metadata_section( $data ) {
+		if ( empty( $data['ability_raw']['meta'] ) ) {
+			return '';
+		}
+
+		$content = "## Metadata\n\n";
+		$meta = $data['ability']['meta'] ?? null;
+		if ( is_array( $meta ) ) {
+			$labels = array(
+				'show_in_rest' => 'REST API availability',
+				'readonly'     => 'Read-only',
+				'destructive'  => 'Destructive',
+				'idempotent'   => 'Idempotent',
+				'instructions' => 'Instructions',
+			);
+			foreach ( $meta as $key => $value ) {
+				$entries = 'annotations' === $key && is_array( $value ) ? $value : array( $key => $value );
+				foreach ( $entries as $name => $entry ) {
+					$label = $labels[ $name ] ?? ( 'annotations' === $key ? 'Annotation: ' . $name : $name );
+					$display = is_bool( $entry ) ? ( $entry ? 'Yes' : 'No' ) : $this->ability_table_value( $entry );
+					$content .= '**' . $this->ability_table_value( $label ) . ':** ' . $display . PHP_EOL . PHP_EOL;
+				}
+			}
+		} else {
+			$content .= "Metadata is defined dynamically; see the metadata definition.\n\n";
+		}
+		return $content . $this->ability_definition_details( 'Metadata definition', $data['ability_raw']['meta'] );
+	}
+
+	/**
+	 * Creates the files section.
+	 *
+	 * @param array  $data            Extracted item data.
+	 * @param string $github_blob_url Base URL for GitHub blob links.
+	 * @param string $link_ext        Documentation link extension.
+	 * @return string Markdown content.
+	 */
+	private function create_files_section( $data, $github_blob_url, $link_ext ) {
+		$files_content = "## Files\n\n";
+		foreach ( $data['files'] as $file => $signature ) {
+			$files_content .= "- [$file](" . $github_blob_url . str_replace( ':', '#L', $file ) . ")\n";
+			$files_content .= '```php' . PHP_EOL . $signature . PHP_EOL . '```' . PHP_EOL . PHP_EOL;
+		}
+		$files_content .= "\n\n[← All Hooks](Hooks$link_ext)\n";
+
+		return $files_content;
+	}
+
+	/**
+	 * Gets the documentation page name for an extracted item.
+	 *
+	 * @param string $name Extracted item name.
+	 * @param array  $data Extracted item data.
+	 * @return string Documentation page name.
+	 */
+	private function get_documentation_page_name( $name, $data ) {
+		if ( isset( $data['type'] ) && 'wp_register_ability' === $data['type'] ) {
+			return 'ability-' . preg_replace( '/[^a-z0-9_-]+/i', '-', $name );
+		}
+
+		return $name;
 	}
 
 	/**
@@ -1078,7 +1692,7 @@ class WpHookExtractor {
 			mkdir( $docs_path, 0777, true ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir
 		}
 
-		$section_order = array( 'headline', 'deprecation', 'description', 'example', 'parameters', 'returns', 'files' );
+		$section_order = array( 'headline', 'deprecation', 'description', 'ability', 'schemas', 'metadata', 'example', 'parameters', 'returns', 'files' );
 
 		foreach ( $documentation['hooks'] as $hook => $sections ) {
 			$doc = '';
@@ -1088,7 +1702,8 @@ class WpHookExtractor {
 					$doc .= $sections[ $section_key ];
 				}
 			}
-			file_put_contents( $docs_path . "/$hook.md", $doc ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+			$page_name = isset( $documentation['pages'][ $hook ] ) ? $documentation['pages'][ $hook ] : $this->get_documentation_page_name( $hook, $sections );
+			file_put_contents( $docs_path . "/$page_name.md", $doc ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
 		}
 
 		file_put_contents( // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
@@ -1153,7 +1768,7 @@ class WpHookExtractor {
 			// First, find the longest type to align parameters properly.
 			$max_type_length = 0;
 			foreach ( $params as $param_info ) {
-				$parts = explode( ' ', $param_info, 2 );
+				$parts = $this->split_type( $param_info, 2 );
 				if ( count( $parts ) === 2 ) {
 					$max_type_length = max( $max_type_length, strlen( $parts[0] ) );
 				}
@@ -1161,7 +1776,7 @@ class WpHookExtractor {
 
 			foreach ( $params as $i => $param_info ) {
 				// Parse parameter information.
-				$parts = explode( ' ', $param_info, 2 );
+				$parts = $this->split_type( $param_info, 2 );
 
 				if ( count( $parts ) === 2 ) {
 					// We have both type and variable name.
@@ -1204,13 +1819,13 @@ class WpHookExtractor {
 		// Add return type for filters.
 		if ( 'filter' === $hook_type ) {
 			if ( ! empty( $return_type ) ) {
-				$return_parts = preg_split( '/ +/', $return_type, 2 );
+				$return_parts = $this->split_type( $return_type, 2 );
 				$return_type  = $return_parts[0];
 				$return_desc  = $return_parts[1] ?? '';
 				$doc         .= " * @return {$return_type} {$return_desc}\n";
 			} elseif ( ! empty( $params ) ) {
 				// If we have parameters, assume we return the first parameter's type.
-				$first_param = explode( ' ', $params[0], 2 );
+				$first_param = $this->split_type( $params[0], 2 );
 				if ( count( $first_param ) === 2 ) {
 					$doc .= " * @return {$first_param[0]} The filtered value.\n";
 				} else {
@@ -1350,6 +1965,34 @@ class WpHookExtractor {
 	 */
 	private function get_hook_name_for_example( $hook ) {
 		return preg_replace( '/\{\$[^}]+\}/', '*', $hook );
+	}
+
+	/**
+	 * Split a tag value on spaces like preg_split( '/ +/' ), but keep a type
+	 * such as array<string, string[]> or array{a: int} in one piece.
+	 *
+	 * @param string $value The tag value, starting with the type.
+	 * @param int    $limit Maximum number of parts.
+	 * @return string[] The parts.
+	 */
+	private function split_type( $value, $limit ) {
+		$depth  = 0;
+		$length = strlen( $value );
+		for ( $i = 0; $i < $length; $i++ ) {
+			$char = $value[ $i ];
+			if ( false !== strpos( '<{(', $char ) ) {
+				++$depth;
+			} elseif ( false !== strpos( '>})', $char ) ) {
+				$depth = max( 0, $depth - 1 );
+			} elseif ( 0 === $depth && ' ' === $char ) {
+				$rest = ltrim( substr( $value, $i ), ' ' );
+				if ( '' === $rest ) {
+					return array( substr( $value, 0, $i ) );
+				}
+				return array_merge( array( substr( $value, 0, $i ) ), preg_split( '/ +/', $rest, $limit - 1 ) );
+			}
+		}
+		return array( $value );
 	}
 
 	/**
